@@ -541,6 +541,145 @@ func TestScanLocalMetaSeriesSeasonsMerge(t *testing.T) {
 	}
 }
 
+// 本地 NFO 优先级高于目录名/文件名识别：目录名和文件名里的标题/年份/番号
+// 只做兜底，NFO 写了就以 NFO 为准；同时标记 local_meta 让在线刮削不覆盖。
+func TestScanNFOPriorityOverFilename(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "电影", "错误片名 (1999) {tmdb-111}")
+	writeStrm(t, filepath.Join(dir, "WRONG-001.2020.strm"),
+		"http://host/strm/1/drive?drive_id=1&file_id=1&size=100&file_name=WRONG-001.2020.mp4")
+	nfoBody := `<?xml version="1.0" encoding="UTF-8"?>
+<movie>
+  <title>正确的本地标题</title>
+  <originaltitle>Correct Original</originaltitle>
+  <year>2025</year>
+  <plot>本地简介</plot>
+  <tmdbid>222</tmdbid>
+</movie>`
+	if err := os.WriteFile(filepath.Join(dir, "WRONG-001.2020.nfo"), []byte(nfoBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	db, sc := newScanTestDB(t, root)
+	if _, err := sc.ScanAll(); err != nil {
+		t.Fatal(err)
+	}
+
+	var movie *store.Item
+	items, _, err := db.QueryItems(store.ItemQuery{Recursive: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, it := range items {
+		if it.Type == store.TypeMovie {
+			movie = it
+		}
+	}
+	if movie == nil {
+		t.Fatal("movie item not found")
+	}
+	if movie.Name != "正确的本地标题" {
+		t.Fatalf("name = %q, want NFO title", movie.Name)
+	}
+	if movie.ProductionYear != 2025 {
+		t.Fatalf("year = %d, want NFO year 2025", movie.ProductionYear)
+	}
+	if movie.TmdbID != "222" {
+		t.Fatalf("tmdb_id = %q, want NFO tmdb 222", movie.TmdbID)
+	}
+	if movie.LocalMeta != 1 {
+		t.Fatalf("local_meta = %d, want 1", movie.LocalMeta)
+	}
+}
+
+// tvshow.nfo 的剧名/年份/TMDB ID 同样高于目录名识别；单集 NFO 标题作为单集名。
+func TestScanSeriesNFOPriorityOverFilename(t *testing.T) {
+	root := t.TempDir()
+	showDir := filepath.Join(root, "错误剧名 (1999) {tmdb-111}")
+	seasonDir := filepath.Join(showDir, "Season 1")
+	writeStrm(t, filepath.Join(seasonDir, "Wrong.Show.S01E01.2020.strm"),
+		"http://host/strm/1/drive?drive_id=1&file_id=1&size=100&file_name=a.mp4")
+	showNFO := `<?xml version="1.0" encoding="UTF-8"?>
+<tvshow>
+  <title>正确的剧名</title>
+  <year>2025</year>
+  <tmdbid>333</tmdbid>
+  <plot>本地剧简介</plot>
+</tvshow>`
+	if err := os.WriteFile(filepath.Join(showDir, "tvshow.nfo"), []byte(showNFO), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	epNFO := `<episodedetails><title>本地单集标题</title><plot>本地单集简介</plot></episodedetails>`
+	if err := os.WriteFile(filepath.Join(seasonDir, "Wrong.Show.S01E01.2020.nfo"), []byte(epNFO), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	db, sc := newScanTestDB(t, root)
+	if _, err := sc.ScanAll(); err != nil {
+		t.Fatal(err)
+	}
+
+	items, _, err := db.QueryItems(store.ItemQuery{Recursive: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var series, episode *store.Item
+	for _, it := range items {
+		switch it.Type {
+		case store.TypeSeries:
+			series = it
+		case store.TypeEpisode:
+			episode = it
+		}
+	}
+	if series == nil || episode == nil {
+		t.Fatalf("series=%v episode=%v", series, episode)
+	}
+	if series.Name != "正确的剧名" || series.ProductionYear != 2025 || series.TmdbID != "333" {
+		t.Fatalf("series name/year/tmdb = %q/%d/%q, want NFO values", series.Name, series.ProductionYear, series.TmdbID)
+	}
+	if series.LocalMeta != 1 || episode.LocalMeta != 1 {
+		t.Fatalf("local_meta series=%d episode=%d, want 1/1", series.LocalMeta, episode.LocalMeta)
+	}
+	if episode.Name != "本地单集标题" {
+		t.Fatalf("episode name = %q, want NFO title", episode.Name)
+	}
+}
+
+// 带标题目录时 tvshow.nfo 的剧名/年份也优先于目录名：已有库升级后
+// 扫描应改用 NFO 剧名，而不是继续用目录名。
+func TestScanSeriesNFOTitleOverridesTitledDir(t *testing.T) {
+	root := t.TempDir()
+	showDir := filepath.Join(root, "目录剧名 (2019) {tmdb-93352}")
+	writeStrm(t, filepath.Join(showDir, "Season 1", "Show.S01E01.strm"),
+		"http://host/strm/1/drive?drive_id=1&file_id=1&size=100&file_name=a.mp4")
+	showNFO := `<tvshow><title>NFO 剧名</title><year>2020</year></tvshow>`
+	if err := os.WriteFile(filepath.Join(showDir, "tvshow.nfo"), []byte(showNFO), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	db, sc := newScanTestDB(t, root)
+	if _, err := sc.ScanAll(); err != nil {
+		t.Fatal(err)
+	}
+	items, _, err := db.QueryItems(store.ItemQuery{Recursive: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var series *store.Item
+	for _, it := range items {
+		if it.Type == store.TypeSeries {
+			series = it
+		}
+	}
+	if series == nil {
+		t.Fatal("series item not found")
+	}
+	if series.Name != "NFO 剧名" || series.ProductionYear != 2020 {
+		t.Fatalf("series name/year = %q/%d, want NFO values", series.Name, series.ProductionYear)
+	}
+}
+
 // 没有 TMDB ID 时，单集 NFO 的年份也不能把不同季拆开；剧名和年份取 tvshow.nfo。
 func TestScanLocalMetaEpisodeYearDoesNotSplitSeries(t *testing.T) {
 	root := t.TempDir()

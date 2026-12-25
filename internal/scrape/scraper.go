@@ -604,7 +604,7 @@ func (s *Scraper) scrapeSeasonEpisodes(ctx context.Context, it *store.Item, only
 			continue
 		}
 		image := poster
-		if s.EpisodeStills() && ep.StillPath != "" {
+		if s.EpisodeStills() && ep.StillPath != "" && !hasLocalEpisodeImage(item) {
 			if still, err := s.tmdb().DownloadImage(ctx, ep.StillPath, s.StillSize(), s.cfg.DataDir); err == nil && still != "" {
 				image = still
 			} else if err != nil {
@@ -1197,6 +1197,10 @@ func (s *Scraper) backfillStills(ctx context.Context, seasons []store.SeriesSeas
 			if err != nil {
 				continue
 			}
+			// 本地 NFO/海报已经给了封面，不再下载剧照覆盖（UpdateItemImage 也会挡）。
+			if hasLocalEpisodeImage(item) {
+				continue
+			}
 			still, err := s.tmdb().DownloadImage(ctx, ep.StillPath, s.StillSize(), s.cfg.DataDir)
 			if err != nil {
 				s.log.Warn("download episode still failed", "item", item.ID, "err", err)
@@ -1597,7 +1601,7 @@ func (s *Scraper) scrapeMovie(ctx context.Context, it *store.Item) error {
 		_ = s.db.RecordScrapeFailure(it.ID, store.FailureBackdrop, err.Error())
 	} else {
 		_ = s.db.ClearScrapeFailure(it.ID, store.FailureBackdrop)
-		_ = s.db.SetItemImage(it.ID, "Backdrop", backdrop)
+		_ = s.db.UpdateItemBackdrop(it.ID, backdrop)
 	}
 	logo, logoChecked := s.downloadLogo(ctx, m.Images.Logos, it.ID)
 	if logoChecked {
@@ -1668,7 +1672,7 @@ func (s *Scraper) scrapeSeries(ctx context.Context, it *store.Item) error {
 		_ = s.db.RecordScrapeFailure(it.ID, store.FailureBackdrop, err.Error())
 	} else {
 		_ = s.db.ClearScrapeFailure(it.ID, store.FailureBackdrop)
-		_ = s.db.SetItemImage(it.ID, "Backdrop", backdrop)
+		_ = s.db.UpdateItemBackdrop(it.ID, backdrop)
 	}
 	logo, logoChecked := s.downloadLogo(ctx, tv.Images.Logos, it.ID)
 	if logoChecked {
@@ -1735,7 +1739,9 @@ func (s *Scraper) scrapeSeason(ctx context.Context, it *store.Item) error {
 		if image == "" {
 			image = poster
 		}
-		if s.EpisodeStills() && ep.StillPath != "" {
+		// 本地 NFO/海报已经给了单集封面时不再下载剧照，免得白下图片；
+		// UpdateEpisodeMetadataMany 也会保留本地值。
+		if s.EpisodeStills() && ep.StillPath != "" && !hasLocalEpisodeImage(item) {
 			if still, err := s.tmdb().DownloadImage(ctx, ep.StillPath, s.StillSize(), s.cfg.DataDir); err != nil {
 				s.log.Warn("download episode still failed", "item", item.ID, "err", err)
 			} else if still != "" {
@@ -1789,4 +1795,11 @@ func (s *Scraper) SetCredentials(keys []string, proxy string) error {
 		s.cfg.TMDBImageBase, proxy, s.log)
 	s.client.Store(client)
 	return nil
+}
+
+// hasLocalEpisodeImage 判断单集是否已经有本地 NFO/海报给的封面。
+// local_meta=1 且 image_path 非空说明封面来自本地，TMDB 剧照不应覆盖，
+// 也不用再下载剧照浪费流量。
+func hasLocalEpisodeImage(it *store.Item) bool {
+	return it != nil && it.LocalMeta == 1 && it.ImagePath != ""
 }

@@ -48,8 +48,11 @@ func (d *DB) PosterBackfillItems() ([]PosterItem, error) {
 
 // SetPoster 给原本没有海报的条目单独写一张。
 // 不能复用 ReplacePoster：旧路径为空时它按 image_path 匹配，会一次改掉所有空海报条目。
+// local_meta=1 的条目已有本地海报时不覆盖。
 func (d *DB) SetPoster(id, rel string) error {
-	_, err := d.Exec(`UPDATE items SET image_path = ? WHERE id = ?`, rel, id)
+	_, err := d.Exec(`UPDATE items
+   SET image_path = CASE WHEN local_meta = 1 AND image_path <> '' THEN image_path ELSE ? END
+ WHERE id = ?`, rel, id)
 	return err
 }
 
@@ -78,8 +81,11 @@ func TMDBImagePath(rel string) bool {
 
 // ReplacePoster 把同组条目的海报一起换掉：季/集通常共享剧集海报，
 // 只改主条目会让子条目继续指向旧文件。
+// 本地 NFO 写的海报（local_meta=1 且 image_path 是 local: 前缀）不跟着换。
 func (d *DB) ReplacePoster(oldPath, newPath string) error {
-	_, err := d.Exec(`UPDATE items SET image_path = ? WHERE image_path = ?`, newPath, oldPath)
+	_, err := d.Exec(`UPDATE items SET image_path = ?
+ WHERE image_path = ? AND NOT (local_meta = 1 AND image_path LIKE 'local:%')`,
+		newPath, oldPath)
 	return err
 }
 

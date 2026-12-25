@@ -38,10 +38,15 @@ func (d *DB) BackdropBackfillItems() ([]BackdropItem, error) {
 // 剧集、季、集通常共享同一个背景图文件，只改主演条目会让子条目继续指向旧文件。
 func (d *DB) ReplaceBackdrop(itemID, oldPath, newPath string) error {
 	if oldPath == "" {
-		_, err := d.Exec(`UPDATE items SET backdrop_path = ? WHERE id = ?`, newPath, itemID)
+		_, err := d.Exec(`UPDATE items
+   SET backdrop_path = CASE WHEN local_meta = 1 AND backdrop_path <> '' THEN backdrop_path ELSE ? END
+ WHERE id = ?`, newPath, itemID)
 		return err
 	}
-	_, err := d.Exec(`UPDATE items SET backdrop_path = ? WHERE backdrop_path = ?`, newPath, oldPath)
+	// 本地 NFO/fanart.jpg 的背景图不跟着换。
+	_, err := d.Exec(`UPDATE items SET backdrop_path = ?
+ WHERE backdrop_path = ? AND NOT (local_meta = 1 AND backdrop_path LIKE 'local:%')`,
+		newPath, oldPath)
 	return err
 }
 

@@ -79,8 +79,11 @@ type Item struct {
 	Genres          string // JSON 数组，如 ["动画","奇幻"]
 	People          string // JSON 数组，如 [{"Name":"...","Role":"...","Type":"Actor"}]
 	ScrapedAt       int64
-	CreatedAt       time.Time
-	UpdatedAt       time.Time
+	// LocalMeta 表示本地 .nfo 已经给这个条目写过元数据。
+	// 本地元数据优先级高于在线刮削：字段非空时，TMDB 刮削不能覆盖。
+	LocalMeta int
+	CreatedAt time.Time
+	UpdatedAt time.Time
 	// ScanDir 是本次解析所在的目录（剧集为剧集根目录），只在 UpsertItem 里用：
 	// 本地海报被删时据此清掉指向该目录的失效 local: 路径，不影响其它版本目录。
 	ScanDir string
@@ -106,8 +109,8 @@ INSERT INTO items (
   sort_key, pinyin, pinyin_abbr, overview,
   production_year, index_number, parent_index_number, series_id, season_id, tmdb_id,
   series_status, run_time_ticks, official_rating, community_rating, premiere_date, image_path,
-  backdrop_path, logo_path, genres, people, scraped_at, created_at, updated_at
-) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+  backdrop_path, logo_path, genres, people, scraped_at, local_meta, created_at, updated_at
+) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 ON CONFLICT(id) DO UPDATE SET
   library_id = excluded.library_id,
   parent_id = excluded.parent_id,
@@ -166,12 +169,13 @@ ON CONFLICT(id) DO UPDATE SET
   genres = CASE WHEN excluded.genres <> '' THEN excluded.genres ELSE items.genres END,
   people = CASE WHEN excluded.people <> '' THEN excluded.people ELSE items.people END,
   scraped_at = MAX(excluded.scraped_at, items.scraped_at),
+  local_meta = MAX(excluded.local_meta, items.local_meta),
   updated_at = excluded.updated_at`,
 		it.ID, it.LibraryID, it.ParentID, it.Type, it.Name, it.OriginalTitle, it.SortName,
 		it.SortKey, it.Pinyin, it.PinyinAbbr, it.Overview,
 		it.ProductionYear, it.IndexNumber, it.ParentIndexNumber, it.SeriesID, it.SeasonID, it.TmdbID,
 		it.SeriesStatus, it.RunTimeTicks, it.OfficialRating, it.CommunityRating, it.PremiereDate, it.ImagePath,
-		it.BackdropPath, it.LogoPath, it.Genres, it.People, it.ScrapedAt, it.CreatedAt.Unix(), now,
+		it.BackdropPath, it.LogoPath, it.Genres, it.People, it.ScrapedAt, it.LocalMeta, it.CreatedAt.Unix(), now,
 		it.ScanDir, it.ScanDir, it.ScanDir, it.ScanDir,
 	)
 	return err
@@ -185,7 +189,9 @@ func (d *DB) MarkTreeScraped(seasonID string) error {
 	return err
 }
 
-// SetItemImage 写入客户端上传的图片路径（Primary / Backdrop / Logo）。
+// SetItemImage 写入图片路径（Primary / Backdrop / Logo）。
+// 面板上传/删除（空路径）是用户明确操作，始终生效；TMDB 刮削写背景图/logo
+// 走 UpdateItemBackdrop / UpdateItemLogo，会被 local_meta 挡住。
 func (d *DB) SetItemImage(id, imageType, rel string) error {
 	var col string
 	switch strings.ToLower(imageType) {
@@ -199,6 +205,18 @@ func (d *DB) SetItemImage(id, imageType, rel string) error {
 		return ErrNotFound
 	}
 	_, err := d.Exec(`UPDATE items SET `+col+` = ? WHERE id = ?`, rel, id)
+	return err
+}
+
+// UpdateItemBackdrop 写回 TMDB 刮削下载的背景图。local_meta=1 且已有背景图时
+// 保留本地图，避免在线刮削盖掉 NFO/fanart.jpg。
+func (d *DB) UpdateItemBackdrop(id, backdropPath string) error {
+	if backdropPath == "" {
+		return nil
+	}
+	_, err := d.Exec(`UPDATE items
+   SET backdrop_path = CASE WHEN local_meta = 1 AND backdrop_path <> '' THEN backdrop_path ELSE ? END
+ WHERE id = ?`, backdropPath, id)
 	return err
 }
 
@@ -228,29 +246,46 @@ type MetadataUpdate struct {
 
 // UpdateItemMetadata 写回电影/剧集/季的刮削结果，并打上 scraped_at。
 // 注意不要动 updated_at：扫描器靠它判断条目是否还存在。
+//
+// 本地 .nfo 是用户明确放进来的元数据，优先级高于文件名识别和在线刮削：
+// local_meta=1 的条目，非空字段（简介、年份、分级、类型、演员、海报/背景图）
+// 只保留本地值，TMDB 刮削只补本地没提供的空缺字段。
 func (d *DB) UpdateItemMetadata(id string, m MetadataUpdate) error {
 	score := RatingScore(m.OfficialRating)
 	now := time.Now().Unix()
 	_, err := d.Exec(`
 UPDATE items SET
-  overview         = CASE WHEN ? <> '' THEN ? ELSE overview END,
-  original_title   = CASE WHEN ? <> '' THEN ? ELSE original_title END,
-  premiere_date    = CASE WHEN ? <> '' THEN ? ELSE premiere_date END,
-  production_year  = CASE WHEN ? > 0 THEN ? ELSE production_year END,
-  community_rating = CASE WHEN ? > 0 THEN ? ELSE community_rating END,
-  run_time_ticks   = CASE WHEN ? > 0 THEN ? ELSE run_time_ticks END,
-  image_path       = CASE WHEN ? <> '' THEN ? ELSE image_path END,
-  backdrop_path    = CASE WHEN ? <> '' THEN ? ELSE backdrop_path END,
-  logo_path        = CASE WHEN ? <> '' THEN ? ELSE logo_path END,
+  overview         = CASE WHEN local_meta = 1 AND overview <> '' THEN overview
+                          WHEN ? <> '' THEN ? ELSE overview END,
+  original_title   = CASE WHEN local_meta = 1 AND original_title <> '' THEN original_title
+                          WHEN ? <> '' THEN ? ELSE original_title END,
+  premiere_date    = CASE WHEN local_meta = 1 AND premiere_date <> '' THEN premiere_date
+                          WHEN ? <> '' THEN ? ELSE premiere_date END,
+  production_year  = CASE WHEN local_meta = 1 AND production_year > 0 THEN production_year
+                          WHEN ? > 0 THEN ? ELSE production_year END,
+  community_rating = CASE WHEN local_meta = 1 AND community_rating > 0 THEN community_rating
+                          WHEN ? > 0 THEN ? ELSE community_rating END,
+  run_time_ticks   = CASE WHEN local_meta = 1 AND run_time_ticks > 0 THEN run_time_ticks
+                          WHEN ? > 0 THEN ? ELSE run_time_ticks END,
+  image_path       = CASE WHEN local_meta = 1 AND image_path <> '' THEN image_path
+                          WHEN ? <> '' THEN ? ELSE image_path END,
+  backdrop_path    = CASE WHEN local_meta = 1 AND backdrop_path <> '' THEN backdrop_path
+                          WHEN ? <> '' THEN ? ELSE backdrop_path END,
+  logo_path        = CASE WHEN local_meta = 1 AND logo_path <> '' THEN logo_path
+                          WHEN ? <> '' THEN ? ELSE logo_path END,
   logo_checked     = CASE WHEN ? THEN 1 ELSE logo_checked END,
   genres_checked_at  = CASE WHEN ? THEN ? ELSE genres_checked_at END,
   rating_checked_at  = CASE WHEN ? THEN ? ELSE rating_checked_at END,
   runtime_checked_at = CASE WHEN ? THEN ? ELSE runtime_checked_at END,
-  genres           = CASE WHEN ? <> '' THEN ? ELSE genres END,
-  people           = CASE WHEN ? <> '' THEN ? ELSE people END,
-  official_rating  = CASE WHEN ? <> '' THEN ? ELSE official_rating END,
+  genres           = CASE WHEN local_meta = 1 AND genres <> '' THEN genres
+                          WHEN ? <> '' THEN ? ELSE genres END,
+  people           = CASE WHEN local_meta = 1 AND people <> '' THEN people
+                          WHEN ? <> '' THEN ? ELSE people END,
+  official_rating  = CASE WHEN local_meta = 1 AND official_rating <> '' THEN official_rating
+                          WHEN ? <> '' THEN ? ELSE official_rating END,
   series_status    = CASE WHEN ? <> '' THEN ? ELSE series_status END,
-  rating_score     = CASE WHEN ? > 0 THEN ? ELSE rating_score END,
+  rating_score     = CASE WHEN local_meta = 1 AND rating_score > 0 THEN rating_score
+                          WHEN ? > 0 THEN ? ELSE rating_score END,
   scraped_at       = ?
 WHERE id = ?`,
 		m.Overview, m.Overview,
@@ -311,14 +346,22 @@ func (d *DB) UpdateEpisodeMetadataMany(updates []EpisodeMetadataUpdate) error {
 	defer func() { _ = tx.Rollback() }()
 	stmt, err := tx.Prepare(`
 UPDATE items SET
-  name            = CASE WHEN ? <> '' THEN ? ELSE name END,
-  overview        = CASE WHEN ? <> '' THEN ? ELSE overview END,
-  premiere_date   = CASE WHEN ? <> '' THEN ? ELSE premiere_date END,
-  run_time_ticks  = CASE WHEN ? > 0 THEN ? ELSE run_time_ticks END,
-  image_path      = CASE WHEN ? <> '' THEN ? ELSE image_path END,
-  backdrop_path   = CASE WHEN ? <> '' THEN ? ELSE backdrop_path END,
-  official_rating = CASE WHEN ? <> '' THEN ? ELSE official_rating END,
-  rating_score    = CASE WHEN ? > 0 THEN ? ELSE rating_score END,
+  name            = CASE WHEN local_meta = 1 AND name <> '' THEN name
+                          WHEN ? <> '' THEN ? ELSE name END,
+  overview        = CASE WHEN local_meta = 1 AND overview <> '' THEN overview
+                          WHEN ? <> '' THEN ? ELSE overview END,
+  premiere_date   = CASE WHEN local_meta = 1 AND premiere_date <> '' THEN premiere_date
+                          WHEN ? <> '' THEN ? ELSE premiere_date END,
+  run_time_ticks  = CASE WHEN local_meta = 1 AND run_time_ticks > 0 THEN run_time_ticks
+                          WHEN ? > 0 THEN ? ELSE run_time_ticks END,
+  image_path      = CASE WHEN local_meta = 1 AND image_path <> '' THEN image_path
+                          WHEN ? <> '' THEN ? ELSE image_path END,
+  backdrop_path   = CASE WHEN local_meta = 1 AND backdrop_path <> '' THEN backdrop_path
+                          WHEN ? <> '' THEN ? ELSE backdrop_path END,
+  official_rating = CASE WHEN local_meta = 1 AND official_rating <> '' THEN official_rating
+                          WHEN ? <> '' THEN ? ELSE official_rating END,
+  rating_score    = CASE WHEN local_meta = 1 AND rating_score > 0 THEN rating_score
+                          WHEN ? > 0 THEN ? ELSE rating_score END,
   scraped_at      = ?
 WHERE id = ?`)
 	if err != nil {
@@ -353,7 +396,11 @@ func (d *DB) UpdateItemRating(id, rating string) error {
 		_, err := d.Exec(`UPDATE items SET rating_checked_at = ? WHERE id = ?`, now, id)
 		return err
 	}
-	_, err := d.Exec(`UPDATE items SET official_rating = ?, rating_score = ?, rating_checked_at = ? WHERE id = ?`,
+	_, err := d.Exec(`UPDATE items
+   SET official_rating = CASE WHEN local_meta = 1 AND official_rating <> '' THEN official_rating ELSE ? END,
+       rating_score = CASE WHEN local_meta = 1 AND rating_score > 0 THEN rating_score ELSE ? END,
+       rating_checked_at = ?
+ WHERE id = ?`,
 		rating, RatingScore(rating), now, id)
 	return err
 }
@@ -376,7 +423,9 @@ func (d *DB) UpdateItemPeople(id, people string) error {
 	if people == "" {
 		return nil
 	}
-	_, err := d.Exec(`UPDATE items SET people = ? WHERE id = ?`, people, id)
+	_, err := d.Exec(`UPDATE items
+   SET people = CASE WHEN local_meta = 1 AND people <> '' THEN people ELSE ? END
+ WHERE id = ?`, people, id)
 	return err
 }
 
@@ -396,7 +445,10 @@ ORDER BY sort_name`, typ)
 
 // UpdateItemLogo 写回 logo 路径并标记已尝试；logoPath 为空表示 TMDB 没有 logo。
 func (d *DB) UpdateItemLogo(id, logoPath string) error {
-	_, err := d.Exec(`UPDATE items SET logo_path = ?, logo_checked = 1 WHERE id = ?`, logoPath, id)
+	_, err := d.Exec(`UPDATE items
+   SET logo_path = CASE WHEN local_meta = 1 AND logo_path <> '' THEN logo_path ELSE ? END,
+       logo_checked = 1
+ WHERE id = ?`, logoPath, id)
 	return err
 }
 
@@ -477,7 +529,10 @@ func (d *DB) UpdateItemRuntime(id string, ticks int64) error {
 		_, err := d.Exec(`UPDATE items SET runtime_checked_at = ? WHERE id = ?`, now, id)
 		return err
 	}
-	_, err := d.Exec(`UPDATE items SET run_time_ticks = ?, runtime_checked_at = ? WHERE id = ?`,
+	_, err := d.Exec(`UPDATE items
+   SET run_time_ticks = CASE WHEN local_meta = 1 AND run_time_ticks > 0 THEN run_time_ticks ELSE ? END,
+       runtime_checked_at = ?
+ WHERE id = ?`,
 		ticks, now, id)
 	return err
 }
@@ -736,15 +791,17 @@ WHERE id = ?
 }
 
 // ResetItemScrape 把单个条目标记为未刮削，让下一次刮削重新拉元数据。
+// 同时清掉 local_meta：手动重新识别/强制重刮是用户明确要覆盖本地元数据，
+// 否则本地字段会一直挡住 TMDB 结果。
 func (d *DB) ResetItemScrape(id string) error {
-	_, err := d.Exec(`UPDATE items SET scraped_at = 0 WHERE id = ?`, id)
+	_, err := d.Exec(`UPDATE items SET scraped_at = 0, local_meta = 0 WHERE id = ?`, id)
 	return err
 }
 
-// ResetSeriesScrape 把剧集及其所有季、单集标记为未刮削。
+// ResetSeriesScrape 把剧集及其所有季、单集标记为未刮削（并清掉 local_meta）。
 func (d *DB) ResetSeriesScrape(seriesID string) error {
 	_, err := d.Exec(`
-UPDATE items SET scraped_at = 0
+UPDATE items SET scraped_at = 0, local_meta = 0
 WHERE id = ? OR (type = 'Season' AND parent_id = ?) OR (type = 'Episode' AND series_id = ?)`,
 		seriesID, seriesID, seriesID)
 	return err
@@ -774,7 +831,9 @@ func (d *DB) UpdateItemImage(id, imagePath string) error {
 	if imagePath == "" {
 		return nil
 	}
-	_, err := d.Exec(`UPDATE items SET image_path = ? WHERE id = ?`, imagePath, id)
+	_, err := d.Exec(`UPDATE items
+   SET image_path = CASE WHEN local_meta = 1 AND image_path <> '' THEN image_path ELSE ? END
+ WHERE id = ?`, imagePath, id)
 	return err
 }
 
@@ -846,7 +905,7 @@ const itemColumns = `id, library_id, parent_id, type, name, original_title, sort
   sort_key, pinyin, pinyin_abbr, overview,
   production_year, index_number, parent_index_number, COALESCE(series_id,''), COALESCE(season_id,''),
   COALESCE(tmdb_id,''), COALESCE(series_status,''), run_time_ticks, official_rating, rating_score, community_rating, premiere_date, image_path,
-  backdrop_path, logo_path, genres, people, scraped_at, created_at, updated_at`
+  backdrop_path, logo_path, genres, people, scraped_at, local_meta, created_at, updated_at`
 
 // LatestSeries 返回某库中「最近有新单集」的剧集，按最新单集添加时间倒序。
 // 首页「最新」横排要的是剧集卡片，而不是同一部剧的每一集。
@@ -2272,7 +2331,7 @@ func scanItem(row interface {
 		&it.SeriesID, &it.SeasonID, &it.TmdbID, &it.SeriesStatus, &it.RunTimeTicks, &it.OfficialRating,
 		&it.RatingScore, &it.CommunityRating,
 		&it.PremiereDate, &it.ImagePath, &it.BackdropPath, &it.LogoPath, &it.Genres, &it.People,
-		&it.ScrapedAt, &createdAt, &updatedAt,
+		&it.ScrapedAt, &it.LocalMeta, &createdAt, &updatedAt,
 	)
 	if err != nil {
 		return nil, err

@@ -168,6 +168,9 @@ func (s *Scraper) refreshSeasonStills(ctx context.Context, ss store.SeriesSeason
 		if err != nil {
 			return err
 		}
+		if hasLocalEpisodeImage(item) {
+			continue
+		}
 		still, err := s.tmdb().DownloadImage(ctx, ep.StillPath, s.StillSize(), s.cfg.DataDir)
 		if err != nil {
 			s.log.Warn("download episode still failed", "item", item.ID, "err", err)

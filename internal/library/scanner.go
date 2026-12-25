@@ -1523,13 +1523,16 @@ func (s *Scanner) parseEntry(f fileRef) (entry, error) {
 		s.nfoApplied.Add(1)
 	}
 	if local != nil {
+		// 本地 NFO 是用户明确放进去的元数据，优先级高于文件名/目录名识别：
+		// 标题、年份、TMDB ID 都以 NFO 为准，文件名/目录只负责补 NFO 没写的空缺。
 		if !meta.IsEpisode && local.Title != "" {
 			meta.Title = local.Title
 		}
 		if local.Year > 0 {
 			meta.Year = local.Year
+			meta.YearFromDir = false
 		}
-		if meta.TmdbID == "" && local.TmdbID != "" {
+		if local.TmdbID != "" {
 			meta.TmdbID = local.TmdbID
 		}
 	}
@@ -1570,16 +1573,16 @@ func seriesMetaFor(meta, pathMeta strm.Metadata, pathTitled bool, show *nfo.Meta
 	if pathTitled && pathMeta.Year > 0 && !pathMeta.YearFromDir {
 		sm.Year = pathMeta.Year
 	}
-	// 没有标题目录（<标题 (年份)>）时，剧名以 tvshow.nfo 为准；有标题目录时
-	// 保持原有优先级，避免已有库的剧集 ID 因为 tvshow.nfo 标题不同而变化。
-	if !pathTitled && show != nil && show.Title != "" {
-		sm.Title = show.Title
-	}
+	// tvshow.nfo 是用户明确放入的剧集级元数据，优先级高于目录名/文件名：
+	// 剧名、首播年份、TMDB ID 都以 tvshow.nfo 为准。
 	if show != nil {
+		if show.Title != "" {
+			sm.Title = show.Title
+		}
 		if show.Year > 0 {
 			sm.Year = show.Year
 		}
-		if sm.TmdbID == "" && show.TmdbID != "" {
+		if show.TmdbID != "" {
 			sm.TmdbID = show.TmdbID
 		}
 	}
@@ -1886,6 +1889,8 @@ func applyLocalMeta(item *store.Item, e entry) {
 	if m == nil {
 		return
 	}
+	// 标记本地元数据来源：后续 TMDB 刮削只补空字段，不覆盖 NFO 已提供的值。
+	item.LocalMeta = 1
 	if item.Type == store.TypeEpisode && m.Title != "" {
 		item.Name = m.Title
 	}
@@ -1929,6 +1934,8 @@ func applySeriesLocalMeta(item *store.Item, m *nfo.Metadata, poster, backdrop st
 	if m == nil {
 		return
 	}
+	// 标记本地元数据来源：后续 TMDB 刮削只补空字段，不覆盖 tvshow.nfo 的值。
+	item.LocalMeta = 1
 	if item.Name == "" || item.Name == "未知剧集" {
 		if m.Title != "" {
 			item.Name = m.Title
